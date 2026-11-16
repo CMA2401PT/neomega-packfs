@@ -64,6 +64,7 @@ type PackFS struct {
 	snapshotIndex map[string]uint32
 	fault         error
 	closed        bool
+	readOnly      bool
 }
 
 // Open 创建或打开单文件容器，并清理上次压缩留下的固定临时文件。
@@ -87,6 +88,31 @@ func Open(path string) (*PackFS, error) {
 	}
 	p.file = f
 	p.path = path
+	return p, nil
+}
+
+// OpenReadOnly 借用已提交的容器内容，让浏览器能读取无写权限的存档。
+// 打开和关闭均不创建文件、清理临时文件或发布提交。
+func OpenReadOnly(path string) (*PackFS, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	if info.Size() == 0 {
+		f.Close()
+		return nil, errors.New("packfs: no valid superblock")
+	}
+	p, err := openStore(f, info.Size())
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	p.file, p.path, p.readOnly = f, path, true
 	return p, nil
 }
 
@@ -143,6 +169,9 @@ func (p *PackFS) mutable(op, name string) error {
 	}
 	if p.closed {
 		return pathError(op, name, fs.ErrClosed)
+	}
+	if p.readOnly {
+		return pathError(op, name, fs.ErrPermission)
 	}
 	return nil
 }
@@ -226,7 +255,7 @@ func (p *PackFS) Close() error {
 		return p.fault
 	}
 	err := p.fault
-	if err == nil {
+	if err == nil && !p.readOnly {
 		err = p.Commit()
 	}
 	p.closed = true
