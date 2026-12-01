@@ -135,6 +135,12 @@ func (p *PackFS) makeObject(parent *object, name string, dir bool) (*object, err
 }
 
 func (p *PackFS) Mkdir(name string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.mkdir(name)
+}
+
+func (p *PackFS) mkdir(name string) error {
 	if err := p.mutable("mkdir", name); err != nil {
 		return err
 	}
@@ -151,6 +157,8 @@ func (p *PackFS) Mkdir(name string) error {
 }
 
 func (p *PackFS) MkdirAll(name string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if err := p.mutable("mkdirall", name); err != nil {
 		return err
 	}
@@ -165,7 +173,7 @@ func (p *PackFS) MkdirAll(name string) error {
 		current = path.Join(current, part)
 		o, err := p.resolve(p.root, current, true)
 		if err == fs.ErrNotExist {
-			if err := p.Mkdir(current); err != nil {
+			if err := p.mkdir(current); err != nil {
 				return err
 			}
 		} else if err != nil {
@@ -210,6 +218,8 @@ func (p *PackFS) stat(root uint32, name string, working bool) (fs.FileInfo, erro
 }
 
 func (p *PackFS) Stat(name string) (fs.FileInfo, error) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
 	if p.closed {
 		return nil, pathError("stat", name, fs.ErrClosed)
 	}
@@ -242,6 +252,8 @@ func (p *PackFS) readDir(root uint32, name string, working bool) ([]fs.DirEntry,
 }
 
 func (p *PackFS) ReadDir(name string) ([]fs.DirEntry, error) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
 	if p.closed {
 		return nil, pathError("readdir", name, fs.ErrClosed)
 	}
@@ -262,6 +274,8 @@ func (p *PackFS) readFile(root uint32, name string, working bool) ([]byte, error
 }
 
 func (p *PackFS) ReadFile(name string) ([]byte, error) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
 	if p.closed {
 		return nil, pathError("readfile", name, fs.ErrClosed)
 	}
@@ -282,6 +296,8 @@ func (p *PackFS) unlinkObject(o *object) error {
 }
 
 func (p *PackFS) Remove(name string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if err := p.mutable("remove", name); err != nil {
 		return err
 	}
@@ -341,6 +357,8 @@ func (p *PackFS) removeTree(o *object) error {
 }
 
 func (p *PackFS) RemoveAll(name string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if err := p.mutable("removeall", name); err != nil {
 		return err
 	}
@@ -362,6 +380,8 @@ func (p *PackFS) RemoveAll(name string) error {
 }
 
 func (p *PackFS) Rename(oldName, newName string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	wrap := func(err error) error { return p.changeError("rename", oldName+" -> "+newName, err) }
 	if err := p.mutable("rename", oldName+" -> "+newName); err != nil {
 		return err

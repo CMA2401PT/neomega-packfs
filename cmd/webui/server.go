@@ -21,9 +21,9 @@ import (
 //go:embed static/*
 var assets embed.FS
 
-// server 用同一把锁覆盖请求中的全部容器操作，包括复制、下载和句柄关闭。
+// server 允许浏览和下载并行，修改请求独占容器直到提交完成。
 type server struct {
-	mu       sync.Mutex
+	mu       sync.RWMutex
 	pack     *packfs.PackFS
 	filename string
 	hosts    map[string]bool
@@ -84,8 +84,13 @@ func (s *server) locked(fn action, write bool) http.HandlerFunc {
 			respondError(w, fs.ErrPermission)
 			return
 		}
-		s.mu.Lock()
-		defer s.mu.Unlock()
+		if write {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+		} else {
+			s.mu.RLock()
+			defer s.mu.RUnlock()
+		}
 		if write && r.URL.Query().Get("snapshot") != "" {
 			respondError(w, fs.ErrPermission)
 			return

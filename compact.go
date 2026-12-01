@@ -100,13 +100,15 @@ func (c *blockCopier) copyBlock(id uint32, kind pageKind) (uint32, error) {
 
 // Compact 先构造并同步完整替代文件，替换并同步目录后才切换实例的底层文件。
 func (p *PackFS) Compact() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if err := p.mutable("compact", p.path); err != nil {
 		return err
 	}
 	if len(p.files) != 0 || len(p.views) != 0 {
 		return pathError("compact", p.path, fs.ErrInvalid)
 	}
-	if err := p.Commit(); err != nil {
+	if err := p.commit(false); err != nil {
 		return err
 	}
 	tempPath := p.path + ".packfs.tmp"

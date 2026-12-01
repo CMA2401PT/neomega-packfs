@@ -5,10 +5,13 @@ import (
 	"io/fs"
 	"math"
 	"os"
+	"sync"
 )
 
 // File 绑定对象而非路径；快照句柄另外保留自己的命名空间根。
 type File struct {
+	// 共享容器读锁的操作用 cursorMu 串行推进本句柄的游标；持容器写锁时可直接访问。
+	cursorMu   sync.Mutex
 	p          *PackFS
 	obj        *object
 	name       string
@@ -44,6 +47,12 @@ func (p *PackFS) Create(name string) (*File, error) {
 }
 
 func (p *PackFS) OpenFile(name string, flag int) (*File, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.openFile(name, flag)
+}
+
+func (p *PackFS) openFile(name string, flag int) (*File, error) {
 	writes := flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC|os.O_APPEND) != 0
 	if writes {
 		if err := p.mutable("open", name); err != nil {
@@ -89,12 +98,14 @@ func (p *PackFS) OpenFile(name string, flag int) (*File, error) {
 }
 
 func (p *PackFS) WriteFile(name string, data []byte) error {
-	f, err := p.Create(name)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	f, err := p.openFile(name, os.O_RDWR|os.O_CREATE|os.O_TRUNC)
 	if err != nil {
 		return err
 	}
-	_, err = f.Write(data)
-	closeErr := f.Close()
+	_, err = f.writeAt(data, 0)
+	closeErr := f.close()
 	if err == nil {
 		err = closeErr
 	}
@@ -131,6 +142,12 @@ func (f *File) writable(op string) error {
 }
 
 func (f *File) ReadAt(b []byte, off int64) (int, error) {
+	f.p.mu.RLock()
+	defer f.p.mu.RUnlock()
+	return f.readAt(b, off)
+}
+
+func (f *File) readAt(b []byte, off int64) (int, error) {
 	if err := f.readable("read"); err != nil {
 		return 0, err
 	}
@@ -145,7 +162,11 @@ func (f *File) ReadAt(b []byte, off int64) (int, error) {
 }
 
 func (f *File) Read(b []byte) (int, error) {
-	n, err := f.ReadAt(b, f.offset)
+	f.p.mu.RLock()
+	defer f.p.mu.RUnlock()
+	f.cursorMu.Lock()
+	defer f.cursorMu.Unlock()
+	n, err := f.readAt(b, f.offset)
 	f.offset += int64(n)
 	return n, err
 }
@@ -163,6 +184,8 @@ func (f *File) writeAt(b []byte, off int64) (int, error) {
 }
 
 func (f *File) WriteAt(b []byte, off int64) (int, error) {
+	f.p.mu.Lock()
+	defer f.p.mu.Unlock()
 	if err := f.writable("write"); err != nil {
 		return 0, err
 	}
@@ -173,6 +196,8 @@ func (f *File) WriteAt(b []byte, off int64) (int, error) {
 }
 
 func (f *File) Write(b []byte) (int, error) {
+	f.p.mu.Lock()
+	defer f.p.mu.Unlock()
 	if err := f.writable("write"); err != nil {
 		return 0, err
 	}
@@ -186,6 +211,10 @@ func (f *File) Write(b []byte) (int, error) {
 }
 
 func (f *File) Seek(offset int64, whence int) (int64, error) {
+	f.p.mu.RLock()
+	defer f.p.mu.RUnlock()
+	f.cursorMu.Lock()
+	defer f.cursorMu.Unlock()
 	if f.closed || f.p.closed {
 		return 0, pathError("seek", f.name, fs.ErrClosed)
 	}
@@ -207,6 +236,8 @@ func (f *File) Seek(offset int64, whence int) (int64, error) {
 }
 
 func (f *File) Truncate(size int64) error {
+	f.p.mu.Lock()
+	defer f.p.mu.Unlock()
 	if err := f.writable("truncate"); err != nil {
 		return err
 	}
@@ -221,6 +252,8 @@ func (f *File) Truncate(size int64) error {
 
 // Sync 提交整个容器，因此同一 PackFS 中其他文件的工作状态也会一起持久化。
 func (f *File) Sync() error {
+	f.p.mu.Lock()
+	defer f.p.mu.Unlock()
 	if f.p.fault != nil {
 		return f.p.fault
 	}
@@ -230,10 +263,12 @@ func (f *File) Sync() error {
 	if f.readOnly {
 		return pathError("sync", f.name, fs.ErrPermission)
 	}
-	return f.p.Commit()
+	return f.p.commit(false)
 }
 
 func (f *File) Stat() (fs.FileInfo, error) {
+	f.p.mu.RLock()
+	defer f.p.mu.RUnlock()
 	if f.closed || f.p.closed {
 		return nil, pathError("stat", f.name, fs.ErrClosed)
 	}
@@ -241,6 +276,10 @@ func (f *File) Stat() (fs.FileInfo, error) {
 }
 
 func (f *File) ReadDir(n int) ([]fs.DirEntry, error) {
+	f.p.mu.RLock()
+	defer f.p.mu.RUnlock()
+	f.cursorMu.Lock()
+	defer f.cursorMu.Unlock()
 	if f.closed || f.p.closed {
 		return nil, pathError("readdir", f.name, fs.ErrClosed)
 	}
@@ -265,12 +304,18 @@ func (f *File) ReadDir(n int) ([]fs.DirEntry, error) {
 		}
 		end = min(end, f.dirOffset+n)
 	}
-	entries := f.dirEntries[f.dirOffset:end]
+	entries := f.dirEntries[f.dirOffset:end:end]
 	f.dirOffset = end
 	return entries, nil
 }
 
 func (f *File) Close() error {
+	f.p.mu.Lock()
+	defer f.p.mu.Unlock()
+	return f.close()
+}
+
+func (f *File) close() error {
 	if f.closed {
 		return pathError("close", f.name, fs.ErrClosed)
 	}

@@ -23,6 +23,8 @@ func (p *PackFS) snapshotRoot(name string) (uint32, error) {
 
 // Snapshot 先持久化工作根，再把该根登记到快照树并发布第二次提交。
 func (p *PackFS) Snapshot(name string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if err := p.mutable("snapshot", name); err != nil {
 		return err
 	}
@@ -34,7 +36,7 @@ func (p *PackFS) Snapshot(name string) error {
 	} else if err != fs.ErrNotExist {
 		return p.changeError("snapshot", name, err)
 	}
-	if err := p.Commit(); err != nil {
+	if err := p.commit(false); err != nil {
 		return err
 	}
 	b := make([]byte, 4)
@@ -45,7 +47,7 @@ func (p *PackFS) Snapshot(name string) error {
 	}
 	p.snapshots = r
 	p.snapshotIndex[name] = p.root
-	if err := p.Commit(); err != nil {
+	if err := p.commit(false); err != nil {
 		return err
 	}
 	p.store.young = make(map[uint32]struct{})
@@ -54,6 +56,8 @@ func (p *PackFS) Snapshot(name string) error {
 
 // Snapshots 从打开时载入的名字索引返回列表，枚举不需要再次读取磁盘。
 func (p *PackFS) Snapshots() []string {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
 	names := make([]string, 0, len(p.snapshotIndex))
 	for name := range p.snapshotIndex {
 		names = append(names, name)
@@ -70,6 +74,8 @@ func (p *PackFS) readSnapshots() error {
 }
 
 func (p *PackFS) DeleteSnapshot(name string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if err := p.mutable("deletesnapshot", name); err != nil {
 		return err
 	}
@@ -100,6 +106,8 @@ var (
 )
 
 func (p *PackFS) SnapshotFS(name string) (*View, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.closed {
 		return nil, pathError("snapshotfs", name, fs.ErrClosed)
 	}
@@ -113,6 +121,8 @@ func (p *PackFS) SnapshotFS(name string) (*View, error) {
 }
 
 func (v *View) Open(name string) (fs.File, error) {
+	v.p.mu.Lock()
+	defer v.p.mu.Unlock()
 	if v.closed || v.p.closed {
 		return nil, pathError("open", name, fs.ErrClosed)
 	}
@@ -126,6 +136,8 @@ func (v *View) Open(name string) (fs.File, error) {
 }
 
 func (v *View) Stat(name string) (fs.FileInfo, error) {
+	v.p.mu.RLock()
+	defer v.p.mu.RUnlock()
 	if v.closed || v.p.closed {
 		return nil, pathError("stat", name, fs.ErrClosed)
 	}
@@ -133,6 +145,8 @@ func (v *View) Stat(name string) (fs.FileInfo, error) {
 }
 
 func (v *View) ReadDir(name string) ([]fs.DirEntry, error) {
+	v.p.mu.RLock()
+	defer v.p.mu.RUnlock()
 	if v.closed || v.p.closed {
 		return nil, pathError("readdir", name, fs.ErrClosed)
 	}
@@ -140,6 +154,8 @@ func (v *View) ReadDir(name string) ([]fs.DirEntry, error) {
 }
 
 func (v *View) ReadFile(name string) ([]byte, error) {
+	v.p.mu.RLock()
+	defer v.p.mu.RUnlock()
 	if v.closed || v.p.closed {
 		return nil, pathError("readfile", name, fs.ErrClosed)
 	}
@@ -147,6 +163,8 @@ func (v *View) ReadFile(name string) ([]byte, error) {
 }
 
 func (v *View) Close() error {
+	v.p.mu.Lock()
+	defer v.p.mu.Unlock()
 	if v.closed {
 		return fs.ErrClosed
 	}
@@ -157,6 +175,8 @@ func (v *View) Close() error {
 
 // Restore 丢弃工作树而保留快照树；打开的视图仍各自引用原来的根。
 func (p *PackFS) Restore(name string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if err := p.mutable("restore", name); err != nil {
 		return err
 	}

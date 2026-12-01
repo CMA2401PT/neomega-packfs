@@ -7,6 +7,7 @@ import (
 	"hash/crc32"
 	"io/fs"
 	"os"
+	"sync"
 )
 
 const formatVersion uint32 = 1
@@ -51,8 +52,10 @@ func decodeSuper(b []byte) (superblock, bool) {
 }
 
 // PackFS 把目录树保存在单个容器内，通过 Commit 发布工作状态。
-// 实例及其文件和视图由同一个 goroutine 使用。
+// 多个 goroutine 可以共享一个实例及其文件和快照视图。
 type PackFS struct {
+	// mu 保护工作树、块存储和句柄生命周期。读操作持共享锁直到数据复制完成。
+	mu    sync.RWMutex
 	store *blockStore
 	file  *os.File
 	path  string
@@ -193,6 +196,8 @@ func (p *PackFS) changeError(op, name string, err error) error {
 
 // Commit 先同步块，再同步发布新根的超级块，最后才释放旧版本独占的空间。
 func (p *PackFS) Commit() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	return p.commit(false)
 }
 
@@ -251,12 +256,14 @@ func (p *PackFS) trim() error {
 
 // Close 在故障后只关闭底层文件，避免重复发布部分完成的事务。
 func (p *PackFS) Close() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.closed {
 		return p.fault
 	}
 	err := p.fault
 	if err == nil && !p.readOnly {
-		err = p.Commit()
+		err = p.commit(false)
 	}
 	p.closed = true
 	if p.file != nil {
