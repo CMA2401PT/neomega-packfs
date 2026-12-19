@@ -6,6 +6,12 @@ import (
 	"sort"
 )
 
+const (
+	nodeTypeLeaf     = 1
+	nodeTypeInternal = 2
+	nodeHeaderSize   = 3
+)
+
 // treeNode 的内节点保存各子树的最小键；叶子不保存跨版本失效的相邻页指针。
 type treeNode struct {
 	leaf     bool
@@ -15,9 +21,9 @@ type treeNode struct {
 }
 
 func decodeNode(b []byte) *treeNode {
-	n := &treeNode{leaf: b[0] == 1}
-	count := int(binary.LittleEndian.Uint16(b[1:3]))
-	off := 3
+	n := &treeNode{leaf: b[0] == nodeTypeLeaf}
+	count := int(binary.LittleEndian.Uint16(b[1:nodeHeaderSize]))
+	off := nodeHeaderSize
 	for i := 0; i < count; i++ {
 		kl := int(binary.LittleEndian.Uint16(b[off : off+2]))
 		off += 2
@@ -40,7 +46,7 @@ func decodeNode(b []byte) *treeNode {
 }
 
 func (n *treeNode) size() int {
-	s := 3
+	s := nodeHeaderSize
 	for i, k := range n.keys {
 		s += 2 + len(k)
 		if n.leaf {
@@ -55,12 +61,12 @@ func (n *treeNode) size() int {
 func (n *treeNode) encode() []byte {
 	b := make([]byte, blockSize)
 	if n.leaf {
-		b[0] = 1
+		b[0] = nodeTypeLeaf
 	} else {
-		b[0] = 2
+		b[0] = nodeTypeInternal
 	}
-	binary.LittleEndian.PutUint16(b[1:3], uint16(len(n.keys)))
-	off := 3
+	binary.LittleEndian.PutUint16(b[1:nodeHeaderSize], uint16(len(n.keys)))
+	off := nodeHeaderSize
 	for i, k := range n.keys {
 		binary.LittleEndian.PutUint16(b[off:off+2], uint16(len(k)))
 		off += 2
@@ -216,7 +222,7 @@ func (s *blockStore) mergeChildren(n *treeNode) error {
 		if err != nil {
 			return err
 		}
-		if a.size()+b.size()-3 > blockSize {
+		if a.size()+b.size()-nodeHeaderSize > blockSize {
 			j++
 			continue
 		}

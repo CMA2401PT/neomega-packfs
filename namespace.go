@@ -8,15 +8,22 @@ import (
 	"time"
 )
 
+const (
+	objectKeyPrefix = 'o'
+	dirKeyPrefix    = 'd'
+	keyPrefixSize   = 1 + 8
+	maxNameLength   = 255
+)
+
 func objectKey(id uint64) []byte {
-	b := make([]byte, 9)
-	b[0] = 'o'
+	b := make([]byte, keyPrefixSize)
+	b[0] = objectKeyPrefix
 	binary.BigEndian.PutUint64(b[1:], id)
 	return b
 }
 func dirKey(parent uint64, name string) []byte {
 	b := objectKey(parent)
-	b[0] = 'd'
+	b[0] = dirKeyPrefix
 	return append(b, name...)
 }
 func idValue(id uint64) []byte { b := make([]byte, 8); binary.LittleEndian.PutUint64(b, id); return b }
@@ -33,7 +40,7 @@ func validPath(name string) bool {
 		return false
 	}
 	for _, part := range strings.Split(name, "/") {
-		if len(part) > 255 {
+		if len(part) > maxNameLength {
 			return false
 		}
 	}
@@ -236,7 +243,7 @@ func (p *PackFS) entries(root uint32, o *object, working bool) ([]fs.DirEntry, e
 		if err != nil {
 			return err
 		}
-		entries = append(entries, infoFor(string(k[9:]), child))
+		entries = append(entries, infoFor(string(k[keyPrefixSize:]), child))
 		return nil
 	})
 	return entries, err
@@ -327,15 +334,13 @@ func (p *PackFS) Remove(name string) error {
 // removeTree 收集当前层的目录项再递归删除，避免遍历过程中改变树的搜索路径。
 func (p *PackFS) removeTree(o *object) error {
 	if o.dir {
-		var children []struct {
+		type dirChild struct {
 			name string
 			id   uint64
 		}
+		var children []dirChild
 		if err := p.store.treeRange(p.root, dirKey(o.id, ""), func(k, v []byte) error {
-			children = append(children, struct {
-				name string
-				id   uint64
-			}{string(k[9:]), binary.LittleEndian.Uint64(v)})
+			children = append(children, dirChild{name: string(k[keyPrefixSize:]), id: binary.LittleEndian.Uint64(v)})
 			return nil
 		}); err != nil {
 			return err

@@ -43,59 +43,76 @@ func (c *blockCopier) copyBlock(id uint32, kind pageKind) (uint32, error) {
 	b := append([]byte(nil), old...)
 	switch kind {
 	case namespacePage, snapshotPage:
-		n := decodeNode(b)
-		if !n.leaf {
-			for i, child := range n.children {
-				n.children[i], err = c.copyBlock(child, kind)
-				if err != nil {
-					return 0, err
-				}
-			}
-		} else {
-			for i, key := range n.keys {
-				if kind == snapshotPage {
-					root, err := c.copyBlock(get32(n.values[i], 0), namespacePage)
-					if err != nil {
-						return 0, err
-					}
-					put32(n.values[i], 0, root)
-				} else if key[0] == 'o' {
-					o := decodeObject(binary.BigEndian.Uint64(key[1:]), n.values[i])
-					if o.size > 8*blockSize {
-						o.indirect, err = c.copyBlock(o.indirect, firstMapPage)
-					} else if o.size > 512 {
-						for j, data := range o.direct {
-							o.direct[j], err = c.copyBlock(data, dataPage)
-							if err != nil {
-								return 0, err
-							}
-						}
-					}
-					if err != nil {
-						return 0, err
-					}
-					n.values[i] = o.encode()
-				}
-			}
-		}
-		b = n.encode()
+		b, err = c.rewriteTreePage(b, kind)
 	case firstMapPage, secondMapPage:
-		childKind := dataPage
-		if kind == firstMapPage {
-			childKind = secondMapPage
-		}
-		for i := 0; i < 1024; i++ {
-			child, err := c.copyBlock(get32(b, i*4), childKind)
-			if err != nil {
-				return 0, err
-			}
-			put32(b, i*4, child)
-		}
+		err = c.rewriteMapPage(b, kind)
+	}
+	if err != nil {
+		return 0, err
 	}
 	if err := writeFullAt(c.target, b, int64(next)*blockSize); err != nil {
 		return 0, err
 	}
 	return next, nil
+}
+
+func (c *blockCopier) rewriteTreePage(b []byte, kind pageKind) ([]byte, error) {
+	n := decodeNode(b)
+	if !n.leaf {
+		for i, child := range n.children {
+			var err error
+			n.children[i], err = c.copyBlock(child, kind)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return n.encode(), nil
+	}
+	for i, key := range n.keys {
+		if kind == snapshotPage {
+			root, err := c.copyBlock(get32(n.values[i], 0), namespacePage)
+			if err != nil {
+				return nil, err
+			}
+			put32(n.values[i], 0, root)
+			continue
+		}
+		if key[0] != objectKeyPrefix {
+			continue
+		}
+		o := decodeObject(binary.BigEndian.Uint64(key[1:]), n.values[i])
+		var err error
+		if o.size > maxDirectSize {
+			o.indirect, err = c.copyBlock(o.indirect, firstMapPage)
+		} else if o.size > maxInlineSize {
+			for j, data := range o.direct {
+				o.direct[j], err = c.copyBlock(data, dataPage)
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
+		n.values[i] = o.encode()
+	}
+	return n.encode(), nil
+}
+
+func (c *blockCopier) rewriteMapPage(b []byte, kind pageKind) error {
+	childKind := dataPage
+	if kind == firstMapPage {
+		childKind = secondMapPage
+	}
+	for i := 0; i < mapEntryCount; i++ {
+		child, err := c.copyBlock(get32(b, i*4), childKind)
+		if err != nil {
+			return err
+		}
+		put32(b, i*4, child)
+	}
+	return nil
 }
 
 // Compact 先构造并同步完整替代文件，替换并同步目录后才切换实例的底层文件。
@@ -111,7 +128,7 @@ func (p *PackFS) Compact() error {
 	if err := p.commit(false); err != nil {
 		return err
 	}
-	tempPath := p.path + ".packfs.tmp"
+	tempPath := p.path + tempFileSuffix
 	temp, err := os.OpenFile(tempPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0666)
 	if err != nil {
 		return err
@@ -123,7 +140,7 @@ func (p *PackFS) Compact() error {
 		}
 		os.Remove(tempPath)
 	}()
-	c := &blockCopier{source: p.store, target: temp, moved: make(map[uint32]uint32), next: 2}
+	c := &blockCopier{source: p.store, target: temp, moved: make(map[uint32]uint32), next: firstAllocBlock}
 	next := p.superblock
 	next.generation++
 	next.root, err = c.copyBlock(p.root, namespacePage)
@@ -139,10 +156,10 @@ func (p *PackFS) Compact() error {
 	}
 	previous := next
 	previous.generation--
-	if err := writeFullAt(temp, previous.encode(), int64(previous.generation%2)*blockSize); err != nil {
+	if err := writeFullAt(temp, previous.encode(), int64(previous.generation%superSlotCount)*blockSize); err != nil {
 		return p.fail(err)
 	}
-	if err := writeFullAt(temp, next.encode(), int64(next.generation%2)*blockSize); err != nil {
+	if err := writeFullAt(temp, next.encode(), int64(next.generation%superSlotCount)*blockSize); err != nil {
 		return p.fail(err)
 	}
 	if err := temp.Sync(); err != nil {

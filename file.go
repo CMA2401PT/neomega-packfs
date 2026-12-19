@@ -25,10 +25,6 @@ type File struct {
 }
 
 var (
-	_ fs.FS          = (*PackFS)(nil)
-	_ fs.ReadDirFS   = (*PackFS)(nil)
-	_ fs.StatFS      = (*PackFS)(nil)
-	_ fs.ReadFileFS  = (*PackFS)(nil)
 	_ fs.ReadDirFile = (*File)(nil)
 	_ io.ReaderAt    = (*File)(nil)
 	_ io.WriterAt    = (*File)(nil)

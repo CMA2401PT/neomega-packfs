@@ -9,8 +9,12 @@ import (
 	"sort"
 )
 
-const blockSize = 4096
-const dirtyLimit = 64 << 20
+const (
+	blockSize       = 4096
+	dirtyLimit      = 64 << 20
+	firstAllocBlock = 2
+	bitmapWordBits  = 64
+)
 
 // blockIO 把持久化边界缩到四个操作，便于模拟掉电时未同步的写入。
 type blockIO interface {
@@ -45,23 +49,23 @@ func newStore(f blockIO, size int64) *blockStore {
 		owned:    make(map[uint32]struct{}),
 		young:    make(map[uint32]struct{}),
 		freed:    make(map[uint32]struct{}),
-		hint:     2,
+		hint:     firstAllocBlock,
 		end:      uint64((size + blockSize - 1) / blockSize),
 		diskSize: size,
 	}
 }
 
 func (s *blockStore) has(id uint32) bool {
-	return int(id/64) < len(s.used) && s.used[id/64]&(uint64(1)<<(id%64)) != 0
+	return int(id/bitmapWordBits) < len(s.used) && s.used[id/bitmapWordBits]&(uint64(1)<<(id%bitmapWordBits)) != 0
 }
 
 func (s *blockStore) mark(id uint32) {
-	for int(id/64) >= len(s.used) {
+	for int(id/bitmapWordBits) >= len(s.used) {
 		s.used = append(s.used, 0)
 	}
-	mask := uint64(1) << (id % 64)
-	if s.used[id/64]&mask == 0 {
-		s.used[id/64] |= mask
+	mask := uint64(1) << (id % bitmapWordBits)
+	if s.used[id/bitmapWordBits]&mask == 0 {
+		s.used[id/bitmapWordBits] |= mask
 		s.usedCount++
 	}
 }
@@ -133,7 +137,7 @@ func (s *blockStore) free(id uint32) {
 func (s *blockStore) reclaim() {
 	for id := range s.freed {
 		if _, ok := s.young[id]; ok {
-			s.used[id/64] &^= uint64(1) << (id % 64)
+			s.used[id/bitmapWordBits] &^= uint64(1) << (id % bitmapWordBits)
 			s.usedCount--
 			delete(s.young, id)
 			if id < s.hint {
@@ -144,11 +148,11 @@ func (s *blockStore) reclaim() {
 		}
 	}
 	s.freed = make(map[uint32]struct{})
-	word := (s.end - 1) / 64
-	for s.used[word] == 0 {
+	word := (s.end - 1) / bitmapWordBits
+	for word > 0 && s.used[word] == 0 {
 		word--
 	}
-	s.end = word*64 + uint64(bits.Len64(s.used[word]))
+	s.end = word*bitmapWordBits + uint64(bits.Len64(s.used[word]))
 }
 
 // spill 在完整更新之间写出缓冲，调用者此时不再持有需要继续修改的页面。
